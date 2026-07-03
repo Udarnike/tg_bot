@@ -1,0 +1,24 @@
+#!/bin/bash
+set -e
+
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<SQL
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${REPL_USER}') THEN
+    CREATE ROLE ${REPL_USER} WITH REPLICATION LOGIN PASSWORD '${REPL_PASSWORD}';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${APP_DB_USER}') THEN
+    CREATE ROLE ${APP_DB_USER} WITH LOGIN PASSWORD '${APP_DB_PASSWORD}';
+  END IF;
+END
+\$\$;
+
+GRANT ALL PRIVILEGES ON TABLE emails, phone_numbers TO ${APP_DB_USER};
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${APP_DB_USER};
+SQL
+
+cat >> "$PGDATA/pg_hba.conf" <<EOF_HBA
+
+host replication ${REPL_USER} 0.0.0.0/0 scram-sha-256
+host ${POSTGRES_DB} ${APP_DB_USER} 0.0.0.0/0 scram-sha-256
+EOF_HBA

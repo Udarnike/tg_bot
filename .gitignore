@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.pyc
+logs/
+
+ansible/secrets.yml
+
+.env
+ansible/secrets.yml
+logs/
+__pycache__/
+*.pyc

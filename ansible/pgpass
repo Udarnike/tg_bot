@@ -1,0 +1,1 @@
+{{ master_ip }}:5432:replication:{{ repl_user }}:{{ repl_password }}

@@ -1,0 +1,342 @@
+---
+- name: Configure PostgreSQL master
+  hosts: db_master
+  become: true
+  vars_files:
+    - secrets.yml
+
+  tasks:
+    - name: Install PostgreSQL packages
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - postgresql-client
+        state: present
+        update_cache: true
+
+    - name: Start PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Read PostgreSQL cluster information
+      ansible.builtin.command: pg_lsclusters --no-header
+      register: pg_cluster_info
+      changed_when: false
+
+    - name: Set PostgreSQL version and cluster name
+      ansible.builtin.set_fact:
+        pg_version: "{{ pg_cluster_info.stdout.split()[0] }}"
+        pg_cluster_name: "{{ pg_cluster_info.stdout.split()[1] }}"
+
+    - name: Set PostgreSQL paths
+      ansible.builtin.set_fact:
+        pg_conf_dir: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}"
+
+    - name: Create PostgreSQL conf.d directory
+      ansible.builtin.file:
+        path: "{{ pg_conf_dir }}/conf.d"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+
+    - name: Copy replication configuration
+      ansible.builtin.copy:
+        src: config-postgresql
+        dest: "{{ pg_conf_dir }}/conf.d/devops_bot.conf"
+        owner: postgres
+        group: postgres
+        mode: "0644"
+
+    - name: Enable conf.d directory
+      ansible.builtin.lineinfile:
+        path: "{{ pg_conf_dir }}/postgresql.conf"
+        line: "include_dir = 'conf.d'"
+        regexp: "^include_dir = 'conf.d'$"
+
+    - name: Configure pg_hba.conf
+      ansible.builtin.template:
+        src: pg_hba.conf
+        dest: "{{ pg_conf_dir }}/pg_hba.conf"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+
+    - name: Restart PostgreSQL after configuration
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+
+    - name: Create database roles
+      become_user: postgres
+      ansible.builtin.shell: |
+        psql -v ON_ERROR_STOP=1 <<'SQL'
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ repl_user }}') THEN
+            CREATE ROLE {{ repl_user }} WITH REPLICATION LOGIN PASSWORD '{{ repl_password }}';
+          ELSE
+            ALTER ROLE {{ repl_user }} WITH REPLICATION LOGIN PASSWORD '{{ repl_password }}';
+          END IF;
+
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{{ app_db_user }}') THEN
+            CREATE ROLE {{ app_db_user }} WITH LOGIN PASSWORD '{{ bot_db_password }}';
+          ELSE
+            ALTER ROLE {{ app_db_user }} WITH LOGIN PASSWORD '{{ bot_db_password }}';
+          END IF;
+        END
+        $$;
+        SQL
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Create application database
+      become_user: postgres
+      ansible.builtin.shell: |
+        psql -tAc "SELECT 1 FROM pg_database WHERE datname='{{ db_name }}'" | grep -q 1 || createdb -O {{ app_db_user }} {{ db_name }}
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Create application tables
+      become_user: postgres
+      ansible.builtin.shell: |
+        psql -d {{ db_name }} -v ON_ERROR_STOP=1 <<'SQL'
+        CREATE TABLE IF NOT EXISTS emails (
+          id SERIAL PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE
+        );
+
+        CREATE TABLE IF NOT EXISTS phone_numbers (
+          id SERIAL PRIMARY KEY,
+          phone_number TEXT NOT NULL UNIQUE
+        );
+
+        ALTER TABLE emails OWNER TO {{ app_db_user }};
+        ALTER TABLE phone_numbers OWNER TO {{ app_db_user }};
+
+        GRANT ALL PRIVILEGES ON TABLE emails, phone_numbers TO {{ app_db_user }};
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {{ app_db_user }};
+        SQL
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+
+- name: Configure PostgreSQL replica
+  hosts: db_replica
+  become: true
+  vars_files:
+    - secrets.yml
+
+  tasks:
+    - name: Install PostgreSQL packages
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - postgresql-client
+        state: present
+        update_cache: true
+
+    - name: Read PostgreSQL cluster information
+      ansible.builtin.command: pg_lsclusters --no-header
+      register: pg_cluster_info
+      changed_when: false
+
+    - name: Set PostgreSQL version and cluster name
+      ansible.builtin.set_fact:
+        pg_version: "{{ pg_cluster_info.stdout.split()[0] }}"
+        pg_cluster_name: "{{ pg_cluster_info.stdout.split()[1] }}"
+
+    - name: Set PostgreSQL paths
+      ansible.builtin.set_fact:
+        pg_conf_dir: "/etc/postgresql/{{ pg_version }}/{{ pg_cluster_name }}"
+        pg_data_dir: "/var/lib/postgresql/{{ pg_version }}/{{ pg_cluster_name }}"
+
+    - name: Check existing replica
+      ansible.builtin.stat:
+        path: "{{ pg_data_dir }}/standby.signal"
+      register: replica_signal
+
+    - name: Stop PostgreSQL before base backup
+      ansible.builtin.systemd:
+        name: postgresql
+        state: stopped
+      when: not replica_signal.stat.exists
+
+    - name: Remove default PostgreSQL data directory
+      ansible.builtin.file:
+        path: "{{ pg_data_dir }}"
+        state: absent
+      when: not replica_signal.stat.exists
+
+    - name: Create empty PostgreSQL data directory
+      ansible.builtin.file:
+        path: "{{ pg_data_dir }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0700"
+      when: not replica_signal.stat.exists
+
+    - name: Create pgpass for base backup
+      ansible.builtin.template:
+        src: pgpass
+        dest: /var/lib/postgresql/.pgpass
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    - name: Wait for PostgreSQL master
+      ansible.builtin.wait_for:
+        host: "{{ master_ip }}"
+        port: 5432
+        timeout: 60
+
+    - name: Create replica from master
+      become_user: postgres
+      ansible.builtin.command: >
+        pg_basebackup
+        -h {{ master_ip }}
+        -p 5432
+        -U {{ repl_user }}
+        -D {{ pg_data_dir }}
+        -Fp
+        -Xs
+        -P
+        -R
+      environment:
+        PGPASSFILE: /var/lib/postgresql/.pgpass
+      args:
+        creates: "{{ pg_data_dir }}/standby.signal"
+
+    - name: Create PostgreSQL conf.d directory
+      ansible.builtin.file:
+        path: "{{ pg_conf_dir }}/conf.d"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+
+    - name: Copy replica PostgreSQL configuration
+      ansible.builtin.copy:
+        src: config-postgresql
+        dest: "{{ pg_conf_dir }}/conf.d/devops_bot.conf"
+        owner: postgres
+        group: postgres
+        mode: "0644"
+
+    - name: Enable conf.d directory on replica
+      ansible.builtin.lineinfile:
+        path: "{{ pg_conf_dir }}/postgresql.conf"
+        line: "include_dir = 'conf.d'"
+        regexp: "^include_dir = 'conf.d'$"
+
+    - name: Configure replica pg_hba.conf
+      ansible.builtin.template:
+        src: pg_hba.conf
+        dest: "{{ pg_conf_dir }}/pg_hba.conf"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+
+    - name: Start PostgreSQL replica
+      ansible.builtin.systemd:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Verify replica mode
+      become_user: postgres
+      ansible.builtin.command: psql -tAc "SELECT pg_is_in_recovery();"
+      register: replica_status
+      changed_when: false
+
+    - name: Show replica mode
+      ansible.builtin.debug:
+        var: replica_status.stdout
+
+
+- name: Deploy Telegram bot
+  hosts: bot
+  become: true
+  vars_files:
+    - secrets.yml
+
+  tasks:
+    - name: Install bot dependencies
+      ansible.builtin.apt:
+        name:
+          - git
+          - python3
+          - python3-pip
+          - python3-venv
+        state: present
+        update_cache: true
+
+    - name: Create Telegram bot user
+      ansible.builtin.user:
+        name: tg_bot
+        system: true
+        create_home: false
+        shell: /usr/sbin/nologin
+
+    - name: Download project from GitHub
+      ansible.builtin.git:
+        repo: "{{ repo_url }}"
+        dest: /opt/devops_bot
+        version: ansible
+        force: true
+
+    - name: Set project ownership
+      ansible.builtin.file:
+        path: /opt/devops_bot
+        state: directory
+        recurse: true
+        owner: tg_bot
+        group: tg_bot
+
+    - name: Create Python virtual environment
+      ansible.builtin.command: python3 -m venv /opt/devops_bot/venv
+      args:
+        creates: /opt/devops_bot/venv/bin/python
+
+    - name: Install Python requirements
+      ansible.builtin.pip:
+        requirements: /opt/devops_bot/bot/requirements.txt
+        virtualenv: /opt/devops_bot/venv
+
+    - name: Create bot environment file
+      ansible.builtin.template:
+        src: bot.env.j2
+        dest: /opt/devops_bot/.env
+        owner: tg_bot
+        group: tg_bot
+        mode: "0600"
+
+    - name: Create bot log directory
+      ansible.builtin.file:
+        path: /opt/devops_bot/bot/logs
+        state: directory
+        owner: tg_bot
+        group: tg_bot
+        mode: "0755"
+
+    - name: Create systemd service
+      ansible.builtin.template:
+        src: devops-bot.service.j2
+        dest: /etc/systemd/system/devops-bot.service
+        mode: "0644"
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Start Telegram bot
+      ansible.builtin.systemd:
+        name: devops-bot
+        state: started
+        enabled: true
